@@ -1,0 +1,243 @@
+// server.js
+// Concurrent Ticket Booking System with Seat Locking and Confirmation
+
+const express = require('express');
+const app = express();
+app.use(express.json());
+
+/**
+ * Seat model:
+ * {
+ *   id: number,
+ *   status: 'available' | 'locked' | 'booked',
+ *   lockedBy: string | null,      // user id who locked it
+ *   lockExpiresAt: number | null, // timestamp (ms)
+ *   lockTimer: Timeout | null     // js timer reference to auto-expire
+ * }
+ */
+
+// Initialize seats (example: 10 seats)
+const seats = Array.from({ length: 10 }, (_, i) => ({
+  id: i + 1,
+  status: 'available',
+  lockedBy: null,
+  lockExpiresAt: null,
+  lockTimer: null,
+}));
+
+const LOCK_DURATION_MS = 60 * 1000; // 1 minute lock expiry
+
+// Helper: get seat by id
+function getSeat(seatId) {
+  return seats.find(s => s.id === seatId);
+}
+
+// Helper: clear lock timer and lock metadata
+function clearLock(seat) {
+  if (!seat) return;
+  if (seat.lockTimer) {
+    clearTimeout(seat.lockTimer);
+    seat.lockTimer = null;
+  }
+  seat.status = 'available';
+  seat.lockedBy = null;
+  seat.lockExpiresAt = null;
+}
+
+// Endpoint: get all seats (with statuses)
+app.get('/seats', (req, res) => {
+  // also indicate remaining lock time if locked
+  const now = Date.now();
+  const response = seats.map(s => ({
+    id: s.id,
+    status: s.status,
+    lockedBy: s.lockedBy,
+    lockExpiresAt: s.lockExpiresAt,
+    lockRemainingMs: s.lockExpiresAt ? Math.max(0, s.lockExpiresAt - now) : null
+  }));
+  res.json({ message: 'Seat list', data: response });
+});
+
+// Endpoint: lock a seat
+// POST /lock  { seatId: <number>, userId: <string> }
+app.post('/lock', (req, res) => {
+  const { seatId, userId } = req.body;
+  if (typeof seatId !== 'number' || !userId) {
+    return res.status(400).json({ message: "Provide { seatId: number, userId: string } in body" });
+  }
+
+  const seat = getSeat(seatId);
+  if (!seat) {
+    return res.status(404).json({ message: `Seat ${seatId} not found` });
+  }
+
+  // Synchronous check and update (Node's single-threaded JS ensures this block is atomic)
+  if (seat.status === 'booked') {
+    return res.status(409).json({ message: `Seat ${seatId} is already booked` });
+  }
+
+  if (seat.status === 'locked') {
+    // If locked but expired (edge case), clean it first
+    const now = Date.now();
+    if (seat.lockExpiresAt && seat.lockExpiresAt <= now) {
+      // expired -> clear and allow lock below
+      clearLock(seat);
+    } else {
+      return res.status(409).json({
+        message: `Seat ${seatId} is currently locked by another user`,
+        lockedBy: seat.lockedBy,
+        lockRemainingMs: seat.lockExpiresAt ? seat.lockExpiresAt - now : null
+      });
+    }
+  }
+
+  // seat is available -> lock it
+  seat.status = 'locked';
+  seat.lockedBy = userId;
+  seat.lockExpiresAt = Date.now() + LOCK_DURATION_MS;
+
+  // Set auto-expiry timer
+  seat.lockTimer = setTimeout(() => {
+    // Only clear if still locked (not booked / re-locked)
+    if (seat.status === 'locked' && seat.lockExpiresAt && seat.lockExpiresAt <= Date.now()) {
+      console.log(`Lock expired for seat ${seat.id} (lockedBy=${seat.lockedBy})`);
+      clearLock(seat);
+    }
+  }, LOCK_DURATION_MS + 50); // small buffer
+
+  return res.json({
+    message: `Seat ${seatId} locked successfully for user ${userId}`,
+    seat: {
+      id: seat.id,
+      status: seat.status,
+      lockedBy: seat.lockedBy,
+      lockExpiresAt: seat.lockExpiresAt
+    }
+  });
+});
+
+// Endpoint: confirm booking
+// POST /confirm  { seatId: <number>, userId: <string> }
+app.post('/confirm', (req, res) => {
+  const { seatId, userId } = req.body;
+  if (typeof seatId !== 'number' || !userId) {
+    return res.status(400).json({ message: "Provide { seatId: number, userId: string } in body" });
+  }
+
+  const seat = getSeat(seatId);
+  if (!seat) {
+    return res.status(404).json({ message: `Seat ${seatId} not found` });
+  }
+
+  // If already booked
+  if (seat.status === 'booked') {
+    return res.status(409).json({ message: `Seat ${seatId} is already booked` });
+  }
+
+  // If not locked or locked by another user
+  if (seat.status !== 'locked') {
+    return res.status(409).json({ message: `Seat ${seatId} is not locked. Please lock before confirming.` });
+  }
+
+  if (seat.lockedBy !== userId) {
+    return res.status(403).json({ message: `Seat ${seatId} is locked by another user (${seat.lockedBy}). You can't confirm.` });
+  }
+
+  // Check expiry
+  if (seat.lockExpiresAt && seat.lockExpiresAt <= Date.now()) {
+    clearLock(seat);
+    return res.status(409).json({ message: `Lock for seat ${seatId} has expired, cannot confirm.` });
+  }
+
+  // Confirm booking
+  if (seat.lockTimer) {
+    clearTimeout(seat.lockTimer);
+    seat.lockTimer = null;
+  }
+  seat.status = 'booked';
+  seat.lockExpiresAt = null;
+  seat.lockedBy = null;
+
+  return res.json({ message: `Seat ${seatId} successfully booked for user ${userId}`, seat: { id: seat.id, status: seat.status } });
+});
+
+// Endpoint: force release a lock (admin / for testing)
+// POST /release { seatId: number }
+app.post('/release', (req, res) => {
+  const { seatId } = req.body;
+  if (typeof seatId !== 'number') {
+    return res.status(400).json({ message: "Provide { seatId: number } in body" });
+  }
+  const seat = getSeat(seatId);
+  if (!seat) return res.status(404).json({ message: `Seat ${seatId} not found` });
+
+  if (seat.status !== 'locked') {
+    return res.status(409).json({ message: `Seat ${seatId} is not locked` });
+  }
+  clearLock(seat);
+  return res.json({ message: `Lock on seat ${seatId} was cleared` });
+});
+
+// Health check
+app.get('/', (req, res) => res.send('Ticket Booking API is up'));
+
+// Start server
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`🎟️ Ticket Booking API running on http://localhost:${PORT}`);
+});
+
+
+// test_concurrent.js
+// Simulation: send concurrent lock requests to the same seat
+
+const axios = require('axios');
+
+const BASE = 'http://localhost:3000';
+const seatId = 1;
+const users = ['userA', 'userB', 'userC', 'userD'];
+
+async function tryLock(user) {
+  try {
+    const resp = await axios.post(`${BASE}/lock`, { seatId, userId: user });
+    console.log(`[${user}] SUCCESS:`, resp.data.message);
+    return { user, success: true, data: resp.data };
+  } catch (err) {
+    if (err.response) {
+      console.log(`[${user}] FAIL:`, err.response.data.message);
+      return { user, success: false, error: err.response.data };
+    } else {
+      console.log(`[${user}] ERROR:`, err.message);
+      return { user, success: false, error: err.message };
+    }
+  }
+}
+
+async function runTest() {
+  console.log('--- Starting concurrent lock test ---');
+  // fire all lock requests at once
+  const promises = users.map(u => tryLock(u));
+  const results = await Promise.all(promises);
+
+  // find who succeeded
+  const winner = results.find(r => r.success);
+  if (!winner) {
+    console.log('No one was able to lock the seat. Maybe it was already booked/locked before test.');
+    return;
+  }
+  console.log('\nWinner:', winner.user);
+
+  // winner tries to confirm
+  try {
+    const resp = await axios.post(`${BASE}/confirm`, { seatId, userId: winner.user });
+    console.log(`\n[${winner.user}] CONFIRM SUCCESS:`, resp.data.message);
+  } catch (err) {
+    console.log(`\n[${winner.user}] CONFIRM FAIL:`, err.response ? err.response.data.message : err.message);
+  }
+
+  // show final seat state
+  const final = await axios.get(`${BASE}/seats`);
+  console.log('\nFinal seats snapshot (first seat):', final.data.data.find(s => s.id === seatId));
+}
+
+runTest().catch(e => console.error(e));
